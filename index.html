@@ -1364,7 +1364,7 @@ const isSpend = (t, pf) => t.kind === 'uitgave' && !(pf || potFundedIds()).has(t
 function flows(p) {
   const pf = potFundedIds();
   const txs = activeTx().filter(t => inP(t.date, p) && !(txKid(t))); // stand-alone: the child's money is not counted here
-  const income = sum(txs.filter(t => t.kind === 'inkomst' && t.category !== 'Toeslagen'), t => t.amount); // 30-11-2026: toeslagen go straight on to Nico
+  const income = sum(txs.filter(t => t.kind === 'inkomst'), t => t.amount);
   const spent = -sum(txs.filter(t => isSpend(t, pf)), t => t.amount);
   const saved = -sum(txs.filter(t => t.kind === 'sparen' && !t.reservationId && !isRepay(S.accounts.get(t.toAccountId))), t => t.amount);
   const cats = {};
@@ -5059,7 +5059,7 @@ function hbOptions(t, accountId) {
     ...((out || any) ? kidCosts(k).filter(f => f.active !== false || f.id === t.fixedId).map(f => ['fx:' + f.id, 'Vaste last: ' + f.name]) : []),
     ...((inn || any) ? (k.incomes || []).map(it => ['inc:' + k.id + ':' + it.id, 'Toeslag: ' + it.name]) : []),
     ['loose:' + k.id, inn ? 'Ander geld voor ' + k.name : 'Andere uitgave voor ' + k.name]]);
-  if (inn || any) g('Inkomsten', [['sal', 'Salaris'], ...(mortgageCfg() ? [['hyp', 'Teruggave hypotheekrente']] : []), ['toe', 'Toeslag (gaat door naar Nico, telt niet mee)'], ...(repayCfg() || t.category === REPAY_CAT ? [['rep', REPAY_CAT]] : [])]);
+  if (inn || any) g('Inkomsten', [['sal', 'Salaris'], ...(mortgageCfg() ? [['hyp', 'Teruggave hypotheekrente']] : []), ['toe', 'Toeslag'], ...(repayCfg() || t.category === REPAY_CAT ? [['rep', REPAY_CAT]] : [])]);
   g('Eigen rekening', accountsSorted().filter(a => a.active !== false && a.id !== (accountId || t.accountId)).map(a => ['own:' + a.id, (inn ? 'Van ' : out ? 'Naar ' : '') + a.name]));
   return groups;
 }
@@ -5115,7 +5115,7 @@ function belegFixOps() {
 }
 
 /* one time (asked for 30-11-2026): no separate page or rules for Nico any more. His fixed costs become Arjan's fixed costs; the childcare is paid
-   back from Nico's savings account (money in, then debited). Toeslagen go straight on to Nico and do not count. The old settings are kept in
+   back from Nico's savings account (money in, then debited). Toeslagen are ordinary income; the transfer to Nico's account is an ordinary transfer to an own account. The old settings are kept in
    config.kidsArchived, nothing is deleted. */
 function noKidOps() {
   const cfg = C(); if (!cfg.setupDone || cfg.noKid3011 || !(cfg.kids || []).length) return cfg.setupDone && !cfg.noKid3011 && !(cfg.kids || []).length ? [{ col: 'config', id: 'main', data: { ...cfg, noKid3011: true } }] : [];
