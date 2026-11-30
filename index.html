@@ -1364,7 +1364,7 @@ const isSpend = (t, pf) => t.kind === 'uitgave' && !(pf || potFundedIds()).has(t
 function flows(p) {
   const pf = potFundedIds();
   const txs = activeTx().filter(t => inP(t.date, p) && !(txKid(t))); // stand-alone: the child's money is not counted here
-  const income = sum(txs.filter(t => t.kind === 'inkomst'), t => t.amount);
+  const income = sum(txs.filter(t => t.kind === 'inkomst' && t.category !== 'Toeslagen'), t => t.amount); // 30-11-2026: toeslagen go straight on to Nico
   const spent = -sum(txs.filter(t => isSpend(t, pf)), t => t.amount);
   const saved = -sum(txs.filter(t => t.kind === 'sparen' && !t.reservationId && !isRepay(S.accounts.get(t.toAccountId))), t => t.amount);
   const cats = {};
@@ -1395,6 +1395,12 @@ const savingAccounts = () => accountsSorted().filter(a => a.active !== false && 
 function savedTo(a, p) { return r2(-sum(activeTx().filter(t => inP(t.date, p) && t.toAccountId === a.id && !t.reservationId && (t.kind === 'sparen' || t.kind === 'overboeking')), t => t.amount)); }
 
 /* "vrij te besteden" for the current period, with every step visible */
+/* the money back for a fixed cost: a transfer from that own account to the free account(s), about the same amount, around the date */
+function refundSeen(x, ids) {
+  const from = x.f.refundFrom, amt = +x.amount, tol = Math.max(1, +x.f.margin || 0), T = today();
+  return activeTx().some(t => t.date <= T && t.date >= addDays(x.due, -20) && t.date <= addDays(x.due, 10) && Math.abs(Math.abs(+t.amount) - amt) <= tol &&
+    ((ids.includes(t.accountId) && t.toAccountId === from && +t.amount > 0) || (t.accountId === from && ids.includes(t.toAccountId) && +t.amount < 0)));
+}
 function freeToSpend() {
   const T = today(), p = periodOf(T), cfg = C();
   const ids = freeAccIds();
@@ -1416,8 +1422,12 @@ function freeToSpend() {
   const planned = activeTx().filter(t => t.date > T && t.date <= p.end && (ids.includes(t.accountId) || (ids.includes(t.toAccountId) && (t.kind === 'overboeking' || t.kind === 'sparen'))));
   const plannedV = r2(sum(planned, t => ids.includes(t.accountId) ? +t.amount : -t.amount));
   if (planned.length && plannedV) lines.push({ key: 'planned', label: `Ingeplande boekingen (${planned.length})`, v: plannedV });
-  const fx = fixedInPeriod(p).filter(x => !x.paid && x.due > known && !(x.f.kid)); // stand-alone: a child's costs are his own
+  // 30-11-2026: a fixed cost paid back from an own account (the childcare: money from Nico's savings account). Payment and money back cancel
+  // out: as long as the money back has not been seen it is expected; once it is in, the cost still has to go even if its date has passed.
+  const fxAll = fixedInPeriod(p).filter(x => !(x.f.kid)), back = fxAll.filter(x => x.f.refundFrom && acc(x.f.refundFrom)).map(x => ({ x, seen: refundSeen(x, ids) }));
+  const fx = fxAll.filter(x => !x.paid && (x.due > known || back.some(b => b.x === x && b.seen)));
   if (fx.length) lines.push({ key: 'fixed', label: `Vaste lasten nog te betalen (${fx.length})`, v: -sum(fx, x => x.amount) });
+  back.filter(b => !b.seen && (b.x.due > known || b.x.paid)).forEach(b => lines.push({ key: 'refund', label: `${b.x.f.name}: geld van ${accName(b.x.f.refundFrom)} nog te ontvangen`, v: r2(+b.x.amount) }));
   const cc = accountsSorted().filter(a => a.role === 'creditcard' && a.active !== false && !ids.includes(a.id));
   let ccDebt = 0;
   cc.forEach(a => { const b = balance(a); if (b != null && b < 0) { ccDebt += -b; const sd = ccSettleDate(a); lines.push({ key: 'cc', label: 'Creditcarduitgaven' + (sd ? ', afschrijving rond ' + fmtShort(sd) : ''), v: b }); } });
@@ -1543,6 +1553,8 @@ function classify(row, accountId, used) {
       if (r.kind || r.category) break;
     }
   }
+  // 30-11-2026: a broad rule (e.g. Belastingdienst → Hypotheekaftrek) must not turn a toeslag into a mortgage refund
+  if (row.amount > 0 && out.category === 'Hypotheekaftrek' && /toeslag|kindgebonden|kinderbijslag|\bsvb\b/.test(text)) { out.kind = 'inkomst'; out.category = 'Toeslagen'; out.why = 'Toeslag'; }
   if (row.amount > 500) {
     const payers = all('salaries').map(s => S.transactions.get(s.transactionId)).filter(Boolean).map(t => norm(t.name).split(' ').slice(0, 2).join(' '));
     if (payers.some(p => p && text.includes(p))) { out.kind = 'inkomst'; out.category = 'Salaris'; out.why = 'Salaris'; }
@@ -1565,9 +1577,10 @@ function classify(row, accountId, used) {
   if (row.amount > 0 && out.kind === 'inkomst' && out.category === 'Inkomsten') {
     const mAmt = row.date ? mortgageAmount(monthKey(row.date)) : 0;
     const rp = repayCfg();
-    if (rp && repayLeft() > 0 && Math.abs(row.amount - rp.amount) <= Math.max(1, rp.amount * 0.03)) { out.category = REPAY_CAT; out.why = 'Terugbetaling kinderopvang'; }
+    // a toeslag named as such goes first (30-11-2026: the same amount as the mortgage refund must not make it one)
+    if (/toeslag|kindgebonden|kinderbijslag|\bsvb\b/.test(text)) out.category = 'Toeslagen';
+    else if (rp && repayLeft() > 0 && Math.abs(row.amount - rp.amount) <= Math.max(1, rp.amount * 0.03)) { out.category = REPAY_CAT; out.why = 'Terugbetaling kinderopvang'; }
     else if (mAmt > 0 && Math.abs(row.amount - mAmt) <= Math.max(1, mAmt * 0.03)) { out.category = 'Hypotheekaftrek'; out.why = 'Teruggave hypotheekrente'; }
-    else if (/toeslag|kindgebonden|kinderbijslag|\bsvb\b/.test(text)) out.category = 'Toeslagen';
   }
   kidClassify(row, out);
   return out;
@@ -1817,6 +1830,7 @@ function render(force) {
   const ae = document.activeElement;
   if (!force && ae && $('#view')?.contains(ae) && /INPUT|SELECT|TEXTAREA/.test(ae.tagName) && ae.type !== 'checkbox') { renderDeferred = true; return; }
   renderDeferred = false;
+  if (UI.page === 'kind' && !kids().length) UI.page = 'overzicht'; // 30-11-2026: e.g. Nico's page no longer exists
   const checks = all('transactions').filter(t => t.status === 'check').length;
   $('#nav').innerHTML = pagesNow().map(p => `<button class="navbtn" data-go="${p.id}" ${UI.page === p.id ? 'aria-current="page"' : ''}>${icon(p.id)}<span>${p.title}</span>${p.id === 'transacties' && checks ? `<span class="count">${checks}</span>` : ''}</button>`).join('');
   const tb = $('#tabbar'), keep = tb.querySelector('.tb-row')?.scrollLeft || 0;
@@ -2432,7 +2446,7 @@ VIEWS.vastelasten = () => {
       else if (pay.paid) status = fxPaidPill(f, due, pay) + (pay.tx ? `<div class="tsub">${pay.tx.source === 'import' ? 'uit bankbestand' : 'met de hand'}</div>` : '');
       else status = fxOpenBtn(f, due);
       const last = all('transactions').filter(t => t.fixedId === f.id && t.status !== 'ignored').sort((a, b) => b.date.localeCompare(a.date))[0];
-      const subs = [fxBelongLabel(f), f.kind === 'jaar' && f.month ? 'elk jaar in ' + MONTHS[f.month - 1] : f.kind === 'kwartaal' && f.month ? 'elke 3 maanden, o.a. in ' + MONTHS[f.month - 1] : f.kind === 'halfjaar' && f.month ? 'elk half jaar, in ' + MONTHS[f.month - 1] + ' en ' + MONTHS[(f.month + 5) % 12] : '', f.arrears ? `huur ${MONTHS[+mk.slice(5) - 1]}, betalen op ${fmtShort(dateIn(addMonths(mk, 1), f.day || 1))}` : f.day ? 'rond de ' + f.day + 'e' : 'eind van de maand', f.accountId && f.accountId !== mainAcc ? accName(f.accountId) : '', last && Math.abs(-last.amount - f.amount) >= 0.5 && f.amount > 0 ? 'laatst ' + eur(-last.amount) : ''].filter(Boolean);
+      const subs = [fxBelongLabel(f), f.refundFrom && acc(f.refundFrom) ? 'geld komt terug van ' + accName(f.refundFrom) : '', f.kind === 'jaar' && f.month ? 'elk jaar in ' + MONTHS[f.month - 1] : f.kind === 'kwartaal' && f.month ? 'elke 3 maanden, o.a. in ' + MONTHS[f.month - 1] : f.kind === 'halfjaar' && f.month ? 'elk half jaar, in ' + MONTHS[f.month - 1] + ' en ' + MONTHS[(f.month + 5) % 12] : '', f.arrears ? `huur ${MONTHS[+mk.slice(5) - 1]}, betalen op ${fmtShort(dateIn(addMonths(mk, 1), f.day || 1))}` : f.day ? 'rond de ' + f.day + 'e' : 'eind van de maand', f.accountId && f.accountId !== mainAcc ? accName(f.accountId) : '', last && Math.abs(-last.amount - f.amount) >= 0.5 && f.amount > 0 ? 'laatst ' + eur(-last.amount) : ''].filter(Boolean);
       return `<tr class="${on(f) ? '' : 'fx-off'}"><td><div class="fx-name">${fxIcon(f)}<div><button type="button" class="link" style="color:var(--ink);text-align:left" data-act="editFixed" data-id="${E(f.id)}"><span class="tname">${E(f.name)}</span></button>${subs.length ? `<div class="tsub">${E(cap(subs.join(' · ')))}</div>` : ''}</div></div></td>
         <td class="num">${f.amount > 0 ? eur(f.amount) : '<span class="muted">wisselend</span>'}${kind === 'jaar' ? `<div class="tsub">${eur(f.amount / 12)} p/m</div>` : kind === 'kwartaal' ? `<div class="tsub">${eur(f.amount / 3)} p/m</div>` : kind === 'halfjaar' ? `<div class="tsub">${eur(f.amount / 6)} p/m</div>` : ''}</td><td class="num">${status}${(() => { const ds = fixedMonthsP(P).map(m => fixedDue(f, m)).filter(d => d && inFixedP(f, d, P)); return ds.length > 1 ? `<div class="tsub">2× deze maand: ${ds.map(d => fmtShort(d) + (fixedPayment(f, d).paid ? ' betaald' : ' open')).join(', ')}</div>` : ''; })()}</td></tr>`;
     }).join('');
@@ -2460,6 +2474,7 @@ function fixedForm(f, preset = {}) {
       ${F.num('day', 'Betaaldag (dag van de maand)', f.day, { min: 1, ph: 'leeg = eind van de maand' })}
       ${F.check('arrears', 'Achteraf: in de maand erna betaald, op de betaaldag hierboven', !!f.arrears, { cls: 'span2' })}
       ${F.select('accountId', 'Betaald vanaf', f.accountId || '', accOpts())}${fxBelongOpts().length > 1 ? F.select('belong', 'Hoort bij', fxBelong(f), fxBelongOpts()) : ''}
+      ${F.select('refundFrom', 'Geld komt terug van', f.refundFrom || '', [['', 'Niemand'], ...accountsSorted().filter(a => a.active !== false && !freeAccIds().includes(a.id)).map(a => [a.id, a.name])])}
       ${F.text('keywords', 'Herkennen aan (woorden, komma ertussen)', f.keywords, { ph: 'bijv. odido, mobiel' })}
       ${F.num('margin', 'Mag afwijken (€)', f.margin ?? 2, { min: 0 })}
       ${F.date('start', 'Vanaf', f.start || '')}${F.date('end', 'Tot en met (leeg = doorlopend)', f.end || '')}
@@ -2474,7 +2489,7 @@ function fixedForm(f, preset = {}) {
       if ((v.kind === 'jaar' || v.kind === 'kwartaal' || v.kind === 'halfjaar') && !v.month) throw new Error('Kies in welke maand dit wordt betaald.');
       if (!syncAsk(form, fxPlaces(v.belong !== undefined ? v.belong : fxBelong(f)))) return false;
       await put('fixed', { ...f, name: v.name, kind: v.kind, amount: r2(v.amount), month: v.kind === 'jaar' || v.kind === 'kwartaal' || v.kind === 'halfjaar' ? +v.month : null, day: v.day ? Math.min(31, Math.max(1, Math.round(v.day))) : null,
-        accountId: v.accountId || null, arrears: !!v.arrears, start: v.start || null, end: v.end || null, pauseUntil: v.pauseUntil || null, pauseFrom: v.pauseUntil ? (f.pauseUntil === v.pauseUntil && f.pauseFrom ? f.pauseFrom : monthKey(today())) : null, keywords: v.keywords, margin: v.margin ?? 2, active: v.active, note: v.note, paidMonths: f.paidMonths || {}, ...(v.belong !== undefined ? { kid: /^kid:/.test(v.belong) ? v.belong.slice(4) : null, car: v.belong === 'car' } : {}) }, isNew ? `${v.name} toegevoegd` : `${v.name} opgeslagen`);
+        accountId: v.accountId || null, arrears: !!v.arrears, start: v.start || null, end: v.end || null, pauseUntil: v.pauseUntil || null, pauseFrom: v.pauseUntil ? (f.pauseUntil === v.pauseUntil && f.pauseFrom ? f.pauseFrom : monthKey(today())) : null, keywords: v.keywords, refundFrom: v.refundFrom || null, margin: v.margin ?? 2, active: v.active, note: v.note, paidMonths: f.paidMonths || {}, ...(v.belong !== undefined ? { kid: /^kid:/.test(v.belong) ? v.belong.slice(4) : null, car: v.belong === 'car' } : {}) }, isNew ? `${v.name} toegevoegd` : `${v.name} opgeslagen`);
     },
   });
 }
@@ -4106,6 +4121,7 @@ function groceryAuto() {
   const run = (msg, ops) => { GROC_BUSY = true; commit(msg, ops, { log: false }).catch(e => console.warn(e)).finally(() => { GROC_BUSY = false; setTimeout(groceryAuto, 0); }); };
   const clean = groceryCleanOps(); if (clean.length) return run('Boodschappen naar Vaste lasten', clean);
   const zw = zwemFixOps(); if (zw.length) return run('Zwemles per kwartaal', zw);
+  const nk = noKidOps(); if (nk.length) return run('Nico: vaste lasten bij Arjan', nk);
   const bl = belegFixOps(); if (bl.length) return run('Beleggen als soort Beleggen', bl);
   const mig = groceryStartOps().length ? groceryStartOps() : groceryWeekMigrateOps();
   if (mig.length) return run('Boodschappen per week', mig);
@@ -5043,7 +5059,7 @@ function hbOptions(t, accountId) {
     ...((out || any) ? kidCosts(k).filter(f => f.active !== false || f.id === t.fixedId).map(f => ['fx:' + f.id, 'Vaste last: ' + f.name]) : []),
     ...((inn || any) ? (k.incomes || []).map(it => ['inc:' + k.id + ':' + it.id, 'Toeslag: ' + it.name]) : []),
     ['loose:' + k.id, inn ? 'Ander geld voor ' + k.name : 'Andere uitgave voor ' + k.name]]);
-  if (inn || any) g('Inkomsten', [['sal', 'Salaris'], ...(mortgageCfg() ? [['hyp', 'Teruggave hypotheekrente']] : []), ...(repayCfg() || t.category === REPAY_CAT ? [['rep', REPAY_CAT]] : [])]);
+  if (inn || any) g('Inkomsten', [['sal', 'Salaris'], ...(mortgageCfg() ? [['hyp', 'Teruggave hypotheekrente']] : []), ['toe', 'Toeslag (gaat door naar Nico, telt niet mee)'], ...(repayCfg() || t.category === REPAY_CAT ? [['rep', REPAY_CAT]] : [])]);
   g('Eigen rekening', accountsSorted().filter(a => a.active !== false && a.id !== (accountId || t.accountId)).map(a => ['own:' + a.id, (inn ? 'Van ' : out ? 'Naar ' : '') + a.name]));
   return groups;
 }
@@ -5058,6 +5074,7 @@ function hbValue(t) {
   if (k && txKid(t) === k.id) return 'loose:' + k.id;
   if (t.category === 'Salaris') return 'sal';
   if (t.category === 'Hypotheekaftrek') return 'hyp';
+  if (t.category === 'Toeslagen') return 'toe';
   if (t.category === REPAY_CAT) return 'rep';
   return '';
 }
@@ -5082,6 +5099,7 @@ function hbApply(doc, v, learn = []) {
   if (type === 'inc' || type === 'loose') return { ...kidApply({ ...base, kidLink: v, kidOn: true, kidManual: true }, base, learn), groceryNo: true };
   if (type === 'sal') return { ...noKid({ ...base, kind: 'inkomst', category: 'Salaris' }), groceryNo: true };
   if (type === 'hyp') return { ...noKid({ ...base, kind: 'inkomst', category: 'Hypotheekaftrek' }), groceryNo: true };
+  if (type === 'toe') return { ...noKid({ ...base, kind: 'inkomst', category: 'Toeslagen' }), groceryNo: true };
   if (type === 'rep') return { ...noKid({ ...base, kind: 'inkomst', category: REPAY_CAT }), groceryNo: true };
   if (type === 'own') { const to = acc(a); if (!to) return doc; const own = kids()[0] && kidOwnAcc(kids()[0]);
     const out = { ...base, kind: isPot(to) ? 'sparen' : 'overboeking', category: isPot(to) ? 'Sparen' : 'Eigen overboeking', toAccountId: to.id, kid: null, kidNoMove: null };
@@ -5094,6 +5112,18 @@ function belegFixOps() {
   const cfg = C(); if (!cfg.setupDone || cfg.belegFix0411) return [];
   const ops = all('fixed').filter(f => /beleg/i.test(f.name || '') && (f.kind === 'maand' || !f.kind)).map(f => ({ col: 'fixed', id: f.id, data: { ...f, kind: 'beleggen' } }));
   return [...ops, { col: 'config', id: 'main', data: { ...cfg, belegFix0411: true } }];
+}
+
+/* one time (asked for 30-11-2026): no separate page or rules for Nico any more. His fixed costs become Arjan's fixed costs; the childcare is paid
+   back from Nico's savings account (money in, then debited). Toeslagen go straight on to Nico and do not count. The old settings are kept in
+   config.kidsArchived, nothing is deleted. */
+function noKidOps() {
+  const cfg = C(); if (!cfg.setupDone || cfg.noKid3011 || !(cfg.kids || []).length) return cfg.setupDone && !cfg.noKid3011 && !(cfg.kids || []).length ? [{ col: 'config', id: 'main', data: { ...cfg, noKid3011: true } }] : [];
+  const own = (cfg.kids || []).map(k => k.money?.accountId).find(id => id && S.accounts.get(id)) || null;
+  const ops = all('fixed').filter(f => f.kid).map(f => ({ col: 'fixed', id: f.id, data: { ...f, kid: null, ...(own && /opvang|\bbso\b|kinderdagverblijf|gastouder|cr[eè]che/i.test(f.name) ? { refundFrom: own } : {}) } }));
+  all('accounts').filter(a => a.kid).forEach(a => ops.push({ col: 'accounts', id: a.id, data: { ...a, kid: null } }));
+  ops.push({ col: 'config', id: 'main', data: { ...cfg, kids: [], kidsArchived: cfg.kids, noKid3011: true, kidFixDone: true } });
+  return ops;
 }
 
 /* ================= start ================= */
