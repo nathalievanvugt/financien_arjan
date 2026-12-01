@@ -4121,7 +4121,7 @@ function groceryAuto() {
   const run = (msg, ops) => { GROC_BUSY = true; commit(msg, ops, { log: false }).catch(e => console.warn(e)).finally(() => { GROC_BUSY = false; setTimeout(groceryAuto, 0); }); };
   const clean = groceryCleanOps(); if (clean.length) return run('Boodschappen naar Vaste lasten', clean);
   const zw = zwemFixOps(); if (zw.length) return run('Zwemles per kwartaal', zw);
-  const nk = noKidOps(); if (nk.length) return run('Nico: vaste lasten bij Arjan', nk);
+  const nk = noKidOps(); if (nk.length) return run('Nico: vaste lasten bij Arjan', nk); const aw = alwOps(); if (aw.length) return run('Toeslagen bij Inkomsten', aw);
   const bl = belegFixOps(); if (bl.length) return run('Beleggen als soort Beleggen', bl);
   const mig = groceryStartOps().length ? groceryStartOps() : groceryWeekMigrateOps();
   if (mig.length) return run('Boodschappen per week', mig);
@@ -4837,7 +4837,7 @@ function investCard() {
 /* ================= Inkomsten (losse versie, 26-10-2026) =================
    Rustig overzicht per periode (salaris tot salaris), zoals Reserveringen: salaris, teruggave hypotheekrente,
    extra inkomsten en andere bijschrijvingen onder elkaar, met Ontvangen / Open (afvinken) / Verwacht.
-   De terugbetaling kinderopvang staat in een eigen blok eronder. Toeslagen voor Nico staan bij Nico. */
+   De terugbetaling kinderopvang staat in een eigen blok eronder. Verwachte toeslagen staan erbij (01-12-2026). */
 const salGotCfg = () => C().salGot || {};
 /* the salary of period p: received booking, salary record, or ticked by hand */
 /* p is a calendar month (31-10-2026): the salary paid in that month (on the pay day, or the Friday before) */
@@ -4873,6 +4873,7 @@ function incRows(p) {
       st: x.status === 'ontvangen' ? { got: true, how: tx ? 'uit bankbestand' : 'met de hand', date: x.receivedOn, undo: `data-act="undoExtra" data-id="${E(x.id)}"` } : !d || d <= TE ? { open: `data-act="linkExtra" data-id="${E(x.id)}"` } : { exp: true },
       open: `data-act="editExtra" data-id="${E(x.id)}"` });
   }
+  rows.push(...alwRows(p, T, TE));
   // other incoming money (refunds, Tikkies, ...) is not shown here: only salary, mortgage refund and extra incomes (27-10-2026)
   return rows.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 }
@@ -4895,7 +4896,7 @@ function incomeOverview() {
   const T = today(), cm = monthKey(T), cur = monthP(cm), nNext = 1 + (UI.incNext || 0), nPrev = UI.incPrev || 0;
   const next = Array.from({ length: nNext }, (_, i) => monthP(addMonths(cm, i + 1)));
   const prev = Array.from({ length: nPrev }, (_, i) => monthP(addMonths(cm, -(i + 1))));
-  return `<div class="row inc-tools"><button type="button" class="btn sm" data-act="salMonths">Salaris per maand</button><button type="button" class="btn sm" data-act="mortgageEdit">Hypotheekrente ${mortgageCfg() ? 'wijzigen' : 'instellen'}</button><button type="button" class="btn sm" data-act="salInfo">Salaris per jaar</button></div>`
+  return `<div class="row inc-tools"><button type="button" class="btn sm" data-act="salMonths">Salaris per maand</button><button type="button" class="btn sm" data-act="mortgageEdit">Hypotheekrente ${mortgageCfg() ? 'wijzigen' : 'instellen'}</button><button type="button" class="btn sm" data-act="salInfo">Salaris per jaar</button><button type="button" class="btn sm" data-act="alwNew">+ Toeslag</button></div>`
     + incPeriodCard(cur, 'nu') + next.map(x => incPeriodCard(x, 'komt nog')).join('')
     + `<div class="inc-more"><button type="button" class="btn" data-act="incNextMore">Volgende maanden tonen</button>${UI.incNext ? '<button type="button" class="btn ghost" data-act="incNextLess">Minder</button>' : ''}</div>`
     + (nPrev ? `<h3 class="xh" style="margin:0 0 -8px">Eerdere maanden</h3>` + prev.map(x => incPeriodCard(x)).join('') : '')
@@ -5124,6 +5125,60 @@ function noKidOps() {
   all('accounts').filter(a => a.kid).forEach(a => ops.push({ col: 'accounts', id: a.id, data: { ...a, kid: null } }));
   ops.push({ col: 'config', id: 'main', data: { ...cfg, kids: [], kidsArchived: cfg.kids, noKid3011: true, kidFixDone: true } });
   return ops;
+}
+
+/* ================= Toeslagen on Inkomsten (01-12-2026) =================
+   config.allowances = [{ id, name, amount, freq: 'maand'|'kwartaal', day, months, got: { 'YYYY-MM': amount } }]
+   Expected toeslagen (for whomever) are ordinary income: shown on Inkomsten as Ontvangen / Open / Verwacht.
+   Received = an incoming booking of about the same amount within 12 days, or any booking in category Toeslagen
+   whose text has the first word of the name. Toeslag bookings without an expected item are listed too. */
+const alwList = () => C().allowances || [];
+const alwWord = it => (String(it.name || '').toLowerCase().match(/[a-zà-ü]{6,}/) || [''])[0];
+function alwRows(p, T, TE) {
+  const rows = [], used = new Set(), cand = activeTx().filter(t => t.kind === 'inkomst' && +t.amount > 0 && !['Salaris', 'Hypotheekaftrek', REPAY_CAT].includes(t.category));
+  const txt = t => (t.name + ' ' + (t.description || '')).toLowerCase();
+  for (const it of alwList()) for (const d of kidIncomeDates(it, p.start, p.end)) {
+    const mk = monthKey(d), w = alwWord(it), tol = Math.max(1, +it.amount * 0.03);
+    const near = cand.filter(t => !used.has(t.id) && Math.abs(diffDays(t.date, d)) <= 12);
+    const tx = near.find(t => Math.abs(+t.amount - +it.amount) <= tol) || near.find(t => t.category === 'Toeslagen' && w && txt(t).includes(w));
+    if (tx) used.add(tx.id);
+    const man = (it.got || {})[mk];
+    rows.push({ key: 'alw' + it.id + mk, date: tx ? tx.date : d, name: it.name, sub: 'toeslag', amount: tx ? r2(+tx.amount) : man != null ? r2(+man) : r2(+it.amount), icon: ['in', 'var(--sys-green)'],
+      st: tx ? { got: true, how: 'uit bankbestand', date: tx.date } : man != null ? { got: true, how: 'met de hand', undo: `data-act="alwTick" data-id="${E(it.id)}" data-mk="${mk}" data-undo="1"` }
+        : d <= TE ? { open: `data-act="alwTick" data-id="${E(it.id)}" data-mk="${mk}"` } : { exp: true },
+      open: `data-act="alwEdit" data-id="${E(it.id)}"` });
+  }
+  for (const t of cand.filter(t => t.category === 'Toeslagen' && !used.has(t.id) && inP(t.date, p)))
+    rows.push({ key: 'alwx' + t.id, date: t.date, name: t.name, sub: 'toeslag', amount: r2(+t.amount), icon: ['in', 'var(--sys-green)'], st: { got: true, how: 'uit bankbestand', date: t.date }, open: `data-act="editTx" data-id="${E(t.id)}"` });
+  return rows;
+}
+function alwForm(it) {
+  const isNew = !it; it = it || { id: uid('alw'), name: '', amount: null, freq: 'maand', day: 20 };
+  const save = list => saveConfig({ allowances: list }, isNew ? 'Toeslag toegevoegd' : 'Toeslag opgeslagen');
+  openSheet({ title: isNew ? 'Toeslag' : it.name,
+    body: `<div class="grid2">${F.text('name', 'Naam', it.name, { req: 1, cls: 'span2', ph: 'Kinderbijslag, kindgebonden budget…' })}${F.money('amount', 'Bedrag per keer', it.amount, { req: 1 })}
+      ${F.select('freq', 'Hoe vaak', it.freq, [['maand', 'Elke maand'], ['kwartaal', 'Elk kwartaal (jan, apr, jul, okt)']])}${F.num('day', 'Rond welke dag van de maand', it.day || 1, { min: 1 })}</div>
+      <p class="small muted">Kinderbijslag (SVB) komt per kwartaal. Kindgebonden budget en kinderopvangtoeslag (Belastingdienst) komen elke maand, meestal rond de 20e.</p>`,
+    extraFoot: isNew ? '' : delBtn(),
+    actions: { delete: () => { closeSheet(); return saveConfig({ allowances: alwList().filter(x => x.id !== it.id) }, `${it.name} verwijderd`); } },
+    onSubmit: v => { if (!isFinite(v.amount) || v.amount <= 0) throw new Error('Vul een bedrag in.');
+      const n = { ...it, name: v.name.trim(), amount: r2(v.amount), freq: v.freq === 'kwartaal' ? 'kwartaal' : 'maand', day: Math.min(31, Math.max(1, Math.round(+v.day || 1))) };
+      return save(alwList().some(x => x.id === it.id) ? alwList().map(x => x.id === it.id ? n : x) : [...alwList(), n]); } });
+}
+ACT.alwNew = () => alwForm(null);
+ACT.alwEdit = el => { const it = alwList().find(x => x.id === el.dataset.id); if (it) alwForm(it); };
+ACT.alwTick = el => {
+  const it = alwList().find(x => x.id === el.dataset.id); if (!it) return; const mk = el.dataset.mk, undo = !!el.dataset.undo;
+  const setGot = g => saveConfig({ allowances: alwList().map(x => x.id === it.id ? { ...x, got: g } : x) }, undo ? `${it.name} weer open` : `${it.name} ontvangen`);
+  openSheet({ title: it.name, submit: undo ? 'Ja, weer open' : 'Ja, ontvangen', body: undo ? '<p>Weer op "nog te ontvangen" zetten?</p>' : `<div class="grid2">${F.money('amount', 'Ontvangen bedrag', it.amount, { req: 1 })}</div><p class="small muted">Staat de toeslag in je bankbestand, dan gebeurt dit vanzelf.</p>`,
+    onSubmit: v => { const g = { ...(it.got || {}) }; if (undo) delete g[mk]; else { if (!isFinite(v.amount) || v.amount <= 0) throw new Error('Vul een bedrag in.'); g[mk] = r2(v.amount); } return setGot(g); } });
+};
+/* one-time: take the expected toeslagen over from Nico's old (archived) settings */
+function alwOps() {
+  const cfg = C(); if (!cfg.setupDone || cfg.alw0112 || !cfg.noKid3011) return [];
+  const src = (cfg.kidsArchived || []).flatMap(k => k.incomes || []).filter(it => +it.amount > 0);
+  const got = it => Object.fromEntries(Object.entries(it.gotMonths || {}).map(([mk, v]) => [mk, +(Array.isArray(v) ? it.amount : v?.amount ?? (typeof v === 'number' ? v : it.amount))]));
+  return [{ col: 'config', id: 'main', data: { ...cfg, alw0112: true, allowances: [...(cfg.allowances || []), ...src.map(it => ({ id: uid('alw'), name: it.name, amount: r2(+it.amount), freq: it.freq === 'kwartaal' ? 'kwartaal' : 'maand', day: +it.day || 20, ...(it.months ? { months: it.months } : {}), got: got(it) }))] } }];
 }
 
 /* ================= start ================= */
